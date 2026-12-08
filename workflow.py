@@ -115,14 +115,16 @@ def compute(model,data,t,z,dim,weights,training=True):
     vals={'similarity':ncc,'smoothness':smooth,'diffusion':diff,'dice':dice,'edge':edge}
     return sum(weights[k]*v for k,v in vals.items()),vals
 
-def predict(model,data,dim,dest,gaussian_sigma=2.0,batch_size=1):
+def predict(model,data,dim,dest,gaussian_sigma=2.0,batch_size=1,selected_warped_images=None):
     if not isinstance(batch_size,int) or batch_size<1:raise ValueError('BATCH_SIZE must be a positive integer')
     if dest.exists() and any(dest.iterdir()):raise FileExistsError(f'Prediction folder not empty: {dest}')
     dest.mkdir(parents=True,exist_ok=True);model.eval();rows=[];raw=data['raw'];masks=data['masks'];zs=data['zs'];aff=data['affine']
     (dest/'config.json').write_text(json.dumps({'saved_mvf':'raw','warped_gaussian_sigma_xy':gaussian_sigma,'gaussian_mode':'reflect','z_smoothing':False,'batch_size':batch_size},indent=2),encoding='utf8')
     with torch.no_grad():
         for t in range(len(raw)):
-            for name,a in [('original_img',raw[t]),('original_anno',masks[t])]:
+            originals=[('original_anno',masks[t])]
+            if selected_warped_images is None or t==0:originals.append(('original_img',raw[t]))
+            for name,a in originals:
                 out=np.zeros_like(a);out[:,:,zs]=a[:,:,zs];nib.save(nib.Nifti1Image(out,aff),dest/f'tf_{t}_{name}.nii.gz')
         def run_batch(pairs):
             slices=[(slice(None),slice(None),z) if dim==2 else (...,) for t,z in pairs]
@@ -138,7 +140,9 @@ def predict(model,data,dim,dest,gaussian_sigma=2.0,batch_size=1):
             anno=torch.cat([tensor(masks[t][sl],dim) for (t,z),sl in zip(pairs,slices)])
             return arr,warp(img,warp_flow)[:,0].cpu().numpy(),warp(anno,warp_flow,'nearest')[:,0].cpu().numpy().astype(np.uint8)
         def save_frame(t,mvf,wi,wa):
-            for name,a in [(f'mvf_moving{t}_fixed0',mvf),(f'tf_{t}_warped_to_tf0_img',wi),(f'tf_{t}_warped_to_tf0_anno',wa)]:nib.save(nib.Nifti1Image(a,aff),dest/f'{name}.nii.gz')
+            outputs=[(f'mvf_moving{t}_fixed0',mvf),(f'tf_{t}_warped_to_tf0_anno',wa)]
+            if selected_warped_images is None or t in selected_warped_images:outputs.append((f'tf_{t}_warped_to_tf0_img',wi))
+            for name,a in outputs:nib.save(nib.Nifti1Image(a,aff),dest/f'{name}.nii.gz')
             row={'tf':t,'valid_slices':len(zs),'mae_raw_before':float(np.abs(raw[t][:,:,zs]-raw[0][:,:,zs]).mean()),'mae_raw_after':float(np.abs(wi[:,:,zs]-raw[0][:,:,zs]).mean())}
             for label in (1,2,3):
                 a=wa[:,:,zs]==label;b=masks[0][:,:,zs]==label;den=a.sum()+b.sum();row[f'dice_label_{label}']=float(2*(a&b).sum()/den) if den else None
@@ -193,13 +197,26 @@ def _logrow(sheet,epoch,phase,values,weights):
 
 def format_losses(values):return ', '.join(f'{k}={v:.4f}' for k,v in values.items())
 
-def run_overfit(dim,cases,epochs,patience,lr,save_every,weights,gaussian_sigma=2.0,batch_size=1,prediction_batch_size=1):
+def run_overfit(dim,cases,epochs,patience,lr,save_every,weights,gaussian_sigma=2.0,batch_size=1,prediction_batch_size=1,pretrained_checkpoint=None,selected_warped_images=None):
     if epochs<1 or patience<1 or save_every<1:raise ValueError('Epochs, patience and save interval must be positive')
     for case in cases:
+        if case=='015':print('WARNING: case 015 annotation slices 20 and 21 require manual review',flush=True)
         torch.manual_seed(42);random.seed(42);data=load(case,dim);out=RESULTS/f'FSD_{dim}d_overfit'/case
         if out.exists() and any(out.iterdir()):raise FileExistsError(out)
-        (out/'log').mkdir(parents=True);(out/'model_weights').mkdir();model=make(dim);opt=torch.optim.Adam(model.parameters(),lr=lr)
-        cfg={'case_id':case,'dim':dim,'direction':'tfx moving, tf0 fixed','weights':weights,'pretrained':str(PRETRAINED) if dim==3 else None,'slices':data['zs'],'batch_size':batch_size,'prediction_batch_size':prediction_batch_size,'prediction_gaussian_sigma_xy':gaussian_sigma}
+        if pretrained_checkpoint is not None:
+            state=torch.load(pretrained_checkpoint,map_location='cpu',weights_only=False)
+            if 'config' in state:
+                checkpoint_cfg=state['config']
+                if checkpoint_cfg.get('dim')!=dim or checkpoint_cfg.get('direction')!='tfx moving, tf0 fixed':raise ValueError('Checkpoint dimension or direction mismatch')
+                model_weights=state['model'];description=f'epoch {state["epoch"]}'
+            elif dim==3 and Path(pretrained_checkpoint).resolve()==PRETRAINED.resolve():
+                model_weights=state;description='original FSD pretrained weights (no direction metadata)'
+            else:raise ValueError('Checkpoint has no configuration; only the original FSD pretrained file is supported without metadata')
+            model=make_model(None) if dim==3 else make(dim);model.load_state_dict(model_weights,strict=True)
+            print(f'{case}: loaded pretrained {pretrained_checkpoint} ({description})',flush=True)
+        else:model=make(dim)
+        (out/'log').mkdir(parents=True);(out/'model_weights').mkdir();opt=torch.optim.Adam(model.parameters(),lr=lr)
+        cfg={'case_id':case,'dim':dim,'direction':'tfx moving, tf0 fixed','weights':weights,'pretrained':str(pretrained_checkpoint) if pretrained_checkpoint is not None else (str(PRETRAINED) if dim==3 else None),'slices':data['zs'],'batch_size':batch_size,'prediction_batch_size':prediction_batch_size,'prediction_gaussian_sigma_xy':gaussian_sigma,'selected_warped_images':selected_warped_images}
         (out/'log'/'config.json').write_text(json.dumps(cfg,indent=2),encoding='utf8')
         wb=openpyxl.Workbook();sh=wb.active;sh.append(['epoch','phase','total',*weights,*['weighted_'+k for k in weights]])
         best=float('inf');stale=0
@@ -211,7 +228,7 @@ def run_overfit(dim,cases,epochs,patience,lr,save_every,weights,gaussian_sigma=2
             print(case,'epoch',ep,format_losses(v),'patience',stale,flush=True)
             if stale>=patience:break
         save_checkpoint(out/'model_weights'/'last.pt',model,opt,ep,cfg)
-        predict(model,data,dim,out/'predictions',gaussian_sigma,prediction_batch_size)
+        predict(model,data,dim,out/'predictions',gaussian_sigma,prediction_batch_size,selected_warped_images)
 
 def select_cases(ids,dim):
     found=[]
